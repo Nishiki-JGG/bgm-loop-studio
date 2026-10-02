@@ -1,0 +1,16 @@
+# External tools
+
+The web editor sends no audio to a server. Its Ogg-only WASM encoder is bundled locally.
+See vendor/THIRD_PARTY.txt in the web distribution for wasm-media-encoders and dependency licenses.
+Opus uses the browser's built-in WebCodecs implementation.
+The Python bridge invokes separately installed tools; FFmpeg and PyMusicLooper are not bundled.
+
+- PyMusicLooper 3.6.0: MIT, Copyright (c) 2025 Hazem Nabil.
+  License: https://github.com/arkrow/PyMusicLooper/blob/master/LICENSE
+  Project: https://github.com/arkrow/PyMusicLooper
+- FFmpeg: LGPL/GPL depending on the installed build and enabled components.
+  License and redistribution requirements: https://ffmpeg.org/legal.html
+  Install a build that includes libvorbis. Nonfree builds are rejected by this bridge.
+
+These tools retain their own licenses. MIT-0 covers only the original BGM Loop Studio code and documentation.
+Check the rights to each input recording, including permission to edit and use it in your intended project.

@@ -1,0 +1,19 @@
+MIT No Attribution (MIT-0)
+
+Copyright (c) Nishiki
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+SPDX-License-Identifier: MIT-0
+Reference: https://spdx.org/licenses/MIT-0.html
+
+適用範囲と日本語での案内
+
+©Nishiki
+BGM Loop Studio のために新規作成したソースコード・文書を、このライセンスで提供します。
+個人・法人、商用・非商用を問わず、無料で利用できます。複製、改変、組み込み、公開、再配布、販売も可能です。クレジット表記・利用連絡・変更内容の公開は不要です。
+本アプリは、制作した作品や書き出した音声に追加の利用制限を設けません。
+読み込む曲の権利、同梱する OGG エンコーダ（vendor/THIRD_PARTY.txt）、および別途導入する PyMusicLooper・FFmpeg 等のライセンスは、それぞれの権利者・ソフトウェアの条件に従います。それらの権利を本ライセンスで変更するものではありません。
+ソフトウェアは現状のまま無保証で提供します。許諾の本文は上記の英語 MIT-0 です。
