@@ -1,7 +1,7 @@
 (function () {
   'use strict';
   const C = window.LoopCore, $ = id => document.getElementById(id);
-  const state = { buffer: null, channels: [], start: 0, end: 0, cue: 0, playOffset: 0, viewStart: 0, viewEnd: 0, selected: 'start', peaks: [], candidates: [], source: null, audioContext: null, gain: null, playing: '', playToken: 0, busy: false, cancel: false, undo: [], redo: [], dragOrigin: null, seamCount: 0, seamGap: 0 };
+  const state = { buffer: null, channels: [], start: 0, end: 0, cue: 0, playOffset: 0, viewStart: 0, viewEnd: 0, selected: 'start', peaks: [], candidates: [], candidateSettings: '', source: null, audioContext: null, gain: null, playing: '', playToken: 0, busy: false, cancel: false, undo: [], redo: [], dragOrigin: null, seamCount: 0, seamGap: 0 };
   const canvas = $('waveform'), ctx = canvas.getContext('2d');
   const formatTime = (sample, precision = 3) => { const seconds = state.buffer ? sample / state.buffer.sampleRate : 0; return Math.floor(seconds / 60) + ':' + (seconds % 60).toFixed(precision).padStart(precision + 3, '0'); };
   const safeName = value => value.trim().replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[. ]+$/g, '') || 'bgm';
@@ -261,7 +261,7 @@
     if (buffer.duration > 600 || buffer.length * buffer.numberOfChannels * 4 > 256 * 1024 * 1024) throw new Error('展開後の上限（10 分 / PCM 256 MiB）を超えています。短いファイルを用意してください。');
     if (!buffer.length) throw new Error('音声のサンプルがありません。');
     stop(); state.buffer = buffer; state.channels = Array.from({ length: buffer.numberOfChannels }, (_, i) => buffer.getChannelData(i));
-    state.start = 0; state.end = buffer.length; state.cue = 0; state.candidates = []; state.undo = []; state.redo = []; state.dragOrigin = null;
+    state.start = 0; state.end = buffer.length; state.cue = 0; state.candidates = []; state.candidateSettings = ''; state.undo = []; state.redo = []; state.dragOrigin = null;
     $('trackId').value = safeName(filename.replace(/\.[^.]+$/, ''));
     $('fileTitle').textContent = filename; $('fileDetail').textContent = synthetic ? '検証用の合成信号 · 曲の素材は含みません' : '展開済み PCM を編集しています · 元ファイルは変更しません';
     $('audioMeta').textContent = buffer.sampleRate.toLocaleString() + ' Hz · ' + buffer.numberOfChannels + ' ch · ' + formatTime(buffer.length);
@@ -329,6 +329,7 @@
     });
   }
   function renderCandidates() {
+    $('candidateSettings').textContent = state.candidateSettings;
     const list = $('candidateList'); list.replaceChildren(); $('candidateCount').textContent = state.candidates.length;
     if (!state.candidates.length) { const empty = document.createElement('p'); empty.className = 'quiet'; empty.textContent = 'まず「簡易検出」で候補を探しましょう。A と B は別々の候補から選べます。'; list.append(empty); return; }
     const counts = new Map();
@@ -348,6 +349,11 @@
         positions.append(badge);
       }
       const note = document.createElement('small'); note.textContent = '長さ ' + formatTime(candidate.loopLength) + ' · 一致度 ' + (candidate.score === undefined ? '—' : candidate.score.toFixed(3));
+      if (candidate.bassScore !== undefined && candidate.rhythmScore !== undefined) {
+        const detail = document.createElement('small'); detail.className = 'candidate-analysis';
+        detail.textContent = '低音 ' + Math.round(candidate.bassScore * 100) + '% · リズム ' + Math.round(candidate.rhythmScore * 100) + '%' + (candidate.melodyScore === undefined ? '' : ' · 音高・和音 ' + Math.round(candidate.melodyScore * 100) + '%');
+        detail.title = '継ぎ目前後の低音・打音・音高と和音の特徴を比較した目安です。正しくつながる確率ではありません。'; note.append(detail);
+      }
       const actions = document.createElement('div'); actions.className = 'candidate-buttons';
       for (const [point, label] of [['start', 'A だけ'], ['end', 'B だけ'], ['both', '両方']]) {
         const button = document.createElement('button'); button.textContent = label; button.type = 'button'; button.disabled = state.busy;
@@ -370,19 +376,28 @@
     try {
       if (file.size > 1024 * 1024) throw new Error('JSON は 1 MiB までです。');
       const parsed = JSON.parse(await file.text()), expected = meta();
-      if (candidates) { state.candidates = C.parseCandidates(parsed, expected); renderCandidates(); status(state.candidates.length + ' 件の候補を読み込みました。', 'success'); }
+      if (candidates) { state.candidates = C.parseCandidates(parsed, expected); state.candidateSettings = '外部 JSON の候補'; renderCandidates(); status(state.candidates.length + ' 件の候補を読み込みました。', 'success'); }
       else { C.validateLoop(parsed, expected); setBounds(parsed.loopStart, parsed.loopStart + parsed.loopLength, '保存したループ位置を復元しました。'); }
     } catch (err) { error(err); }
   }
   async function detect(longer = false) {
     if (state.busy) { state.cancel = true; return; }
     if (!state.buffer) return;
-    state.busy = true; state.cancel = false; stop(); readyControls(); $('detect').disabled = false; $('detect').textContent = '中止'; $('detectProgress').hidden = false; $('detectProgress').value = 0; status('波形の似た区間を探しています…');
+    const settings = { mode: $('detectionMode').value, lengthPreference: $('lengthPreference').value, smoothSeam: $('detectSmooth').checked };
+    if (!longer && $('detectFixedA').checked) settings.fixedStart = state.start;
+    const modeName = { balance: 'バランス', rhythm: 'リズム・低音', melody: 'メロディ・和音' }[settings.mode];
+    const settingName = modeName + ' · ' + { short: '短め', standard: '標準の長さ', long: '長め' }[settings.lengthPreference] + (longer || settings.fixedStart !== undefined ? ' · A 固定' : '') + (settings.smoothSeam ? ' · 滑らかさ優先' : '');
+    state.busy = true; state.cancel = false; stop(); readyControls(); $('detect').disabled = false; $('detect').textContent = '中止'; $('detectProgress').hidden = false; $('detectProgress').value = 0; status(modeName + ' で曲の特徴を調べています…');
     try {
-      meta(); const progress = value => { $('detectProgress').value = value; };
-      const result = longer ? await C.detectLonger(state.channels, state.buffer.sampleRate, state.start, state.end, progress, () => state.cancel) : await C.detectSimple(state.channels, state.buffer.sampleRate, progress, () => state.cancel);
+      meta(); let stage = -1;
+      const progress = value => {
+        $('detectProgress').value = value;
+        const next = value < .35 ? 0 : value < .75 ? 1 : 2;
+        if (next !== stage) { stage = next; status([modeName + ' で曲の特徴を調べています…', modeName + ' の流れが似た区間を探しています…', '元のサンプルで継ぎ目を細かく調整しています…'][stage]); }
+      };
+      const result = longer ? await C.detectLonger(state.channels, state.buffer.sampleRate, state.start, state.end, progress, () => state.cancel, settings) : await C.detectSimple(state.channels, state.buffer.sampleRate, progress, () => state.cancel, settings);
       if (state.cancel) throw new Error('検出を中止しました。');
-      state.candidates = result; renderCandidates();
+      state.candidates = result; state.candidateSettings = settingName; renderCandidates();
       if (longer) setBounds(state.start, result[0].loopStart + result[0].loopLength, 'A はそのまま、より先の B に延ばしました。継ぎ目を試聴してください。');
       else status('簡易候補を ' + state.candidates.length + ' 件作成しました。A だけ・B だけ・両方を選べます。', 'success');
     } catch (err) { error(err); }
@@ -486,7 +501,7 @@
   const help = {
     cue: ['再生開始位置 P', '青い P は試聴を始める位置です。A/B とは別に、波形の下の帯をクリック・ドラッグして指定します。数値欄、先頭へ/Aへ、帯にフォーカスして左右キー（Shiftで10サンプル）、Home/Endでも移動できます。Pを表示で現在の倍率のままその位置へ移動します。\n\n「P から再生」は P から始まり、B に来たら A に戻ります。P が B 以降なら末尾まで一度だけ試聴します。「最初から再生」は常に曲の先頭からです。赤紫の線は現在の再生位置、青い点線と下のPは設定した再生開始位置を示します。\n\nP は試聴専用で、ループタグやJSON、書き出す音には影響しません。P の変更もアンドゥできます。別の曲を読むと先頭に戻ります。'],
     candidateJson: ['候補 JSON とは？', 'ふだんは「簡易検出」を使えば、この画面だけで候補を探せます。\n\n候補 JSON は、外部の PyMusicLooper で解析した開始・終了の候補を取り込むための機能です。\n1.「検出用の展開 PCM WAV」を保存します。\n2. ページ下部の CLI をダウンロードし、README の detect コマンドで解析します。\n3. 作成された candidates.json をここで開きます。\n\n曲 ID・サンプルレート・総サンプル数が現在の曲と一致する必要があります。「ループ JSON」は確定済みの位置を保存する別のファイルで、「保存したループ JSON を復元」から開きます。'],
-    detection: ['候補を選ぶ・長さを延ばす', '「簡易検出」は似た波形を探し、候補を一覧にします。候補の「A だけ」「B だけ」で反対側を変えずに選べます。「両方」はその候補の範囲を丸ごと適用します。✓ の付いた A/B ボタンが現在の位置です。同じ共通番号・色の位置表示は、サンプル単位で同じ位置を示します。A は緑、B はオレンジ、両方一致した候補の枠は紫で示します。\n\n「もっと長め」は現在の A を固定して、今の B より先でつながりやすい場所を探し、一番の候補へ B だけ移動します。ほかの候補の B も選べます。元へ戻すにはアンドゥ。音楽の拍や小節を保証する検出ではないため、継ぎ目を試聴してください。'],
+    detection: ['候補を選ぶ・検出設定', '評価モード\n・バランス：低音・リズム・音高と和音を総合比較。迷ったらこれ。\n・リズム・低音重視：ドラムの打音タイミングとベースの動きを優先。\n・メロディ・和音重視：鳴っている音の高さや和音の流れを優先。主旋律だけを分離する機能ではありません。\n\n長さの好み\n短め／標準／長めで、つながりが近い候補の順位を調整します。拍や小節の数を指定する機能ではありません。\n\n詳細設定\n「現在の A を固定」は、A を 1 サンプルも動かさず B の候補を探します。通常の検出は候補一覧だけを更新するので、B は選んで適用してください。\n「継ぎ目の滑らかさ優先」は、波形の段差や音量差を重く評価します。持続音や環境音で試してください。音を加工したりフェードを足したりはしません。\n設定を変えたら、もう一度「簡易検出」。既存の候補には検出に使った設定を表示します。設定変更だけでは A/B/P は変わりません。\n\n前後約 1.8 秒の特徴を比べ、最後に元サンプルで細かく調整します。一致度や % は正しくつながる確率ではないため、継ぎ目を試聴してください。\n\n「A だけ」「B だけ」は反対側を変えずに選べ、「両方」で範囲を適用。✓ は現在の位置、同じ共通番号・色は同じサンプル位置です。A は緑、B はオレンジ、両方一致の枠は紫。\n\n「もっと長め」は、選択中の設定で常に A を固定し、今の B より先を探して一番の B を適用します。ほかの候補の B も選べます。アンドゥで元へ戻せます。'],
     history: ['アンドゥ / リドゥ', 'A/B/P の変更を最大 100 回戻せます。候補適用、もっと長め、数値入力、±、ゼロ交差、JSON の位置復元、ドラッグが対象です。ドラッグは一回の操作として戻ります。新しく位置を変更するとリドゥは消えます。別の曲を読み込むと履歴をリセットします。\n\nCtrl+Z で戻す、Ctrl+Y または Ctrl+Shift+Z でやり直す（Mac は ⌘）。入力欄の編集中はブラウザの文字編集を優先します。曲 ID、表示倍率、音量、保存済みファイルは履歴の対象外です。'],
     snap: ['ゼロ交差への吸着', '波形がゼロを横切る近くの位置に A/B を寄せ、突然の段差によるクリック音を減らします。ドラッグの吸着はチェックで切り替えられます。± と数値入力は 1 サンプル単位で指定できます。ステレオや残響のある曲ではゼロ交差だけで自然につながるとは限らないので、必ず試聴してください。'],
     seam: ['継ぎ目を試聴', 'B の直前 → A の直後をつなげて繰り返します。「前後」で各側の秒数を選びます。拡大波形の中央が B → A の継ぎ目で、赤紫の線が現在位置です。各回の間に 0.3 秒の無音を置きます。この無音と試聴区間の外端の短いフェードは書き出しには入りません。'],
