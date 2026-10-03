@@ -58,6 +58,24 @@
     for (const channel of channels) jump = Math.max(jump, Math.abs(channel[start] - channel[end - 1]));
     return { jump, db: jump > 0 ? 20 * Math.log10(jump) : -Infinity };
   }
+  function crossfadeTail(channels, start, end, frames, offset = 0, count = frames - offset) {
+    if (!Array.isArray(channels) || !channels.length || channels.length > 2 || !(channels[0] instanceof Float32Array)) throw new Error('フェードにはモノラルかステレオの PCM が必要です。');
+    const total = channels[0].length;
+    if (channels.some(c => !(c instanceof Float32Array) || c.length !== total)) throw new Error('フェードのチャンネル長が一致しません。');
+    integer(start, '開始 A', 0, total - 1); integer(end, '終了 B', start + 1, total);
+    integer(frames, 'フェードのサンプル数', 2, Math.min(start, end - start));
+    integer(offset, 'フェードの処理位置', 0, frames); integer(count, 'フェードの処理長', 0, frames - offset);
+    return channels.map(channel => {
+      const output = new Float32Array(count);
+      for (let j = 0; j < count; j++) {
+        const i = offset + j, weight = i / (frames - 1);
+        const tail = channel[end - frames + i], preroll = channel[start - frames + i];
+        if (!Number.isFinite(tail) || !Number.isFinite(preroll)) throw new Error('フェード区間に不正なサンプルがあります。');
+        output[j] = (1 - weight) * tail + weight * preroll;
+      }
+      return output;
+    });
+  }
   const tick = () => new Promise(resolve => setTimeout(resolve, 0));
   // Analysis is a read-only approximation. Final positions always refer to original PCM.
   const featureWeights = [2, 2, 2, 2, 2, 2, .5, .5, 1.2, 1.2, 1.2, 1, 2.5, 3];
@@ -70,8 +88,11 @@
     return { mode, lengthPreference, smoothSeam: value.smoothSeam === true, fixedStart: value.fixedStart, groups };
   }
   function minimumLoopLength(model, rate) {
+    // Length preferences are constraints on the entire decoded track, not score hints.
+    if (model.options.lengthPreference === 'long') return Math.ceil(model.total / 2);
+    if (model.options.lengthPreference === 'standard') return Math.ceil(model.total / 4);
     const seconds = (model.last - model.first) * model.hop / rate;
-    return Math.round(rate * Math.max(1, Math.min(8, seconds * .12) * (model.options.lengthPreference === 'short' ? .5 : 1)));
+    return Math.ceil(rate * Math.max(1, Math.min(4, seconds * .06)));
   }
   function lengthPenalty(model, length) {
     const proportion = Math.max(0, Math.min(1, length / Math.max(1, (model.last - model.first) * model.hop)));
@@ -273,6 +294,7 @@
     return chosen.map(({ rank, ...c }) => c);
   }
   async function fixedStartCandidates(channels, rate, model, start, minEnd, onProgress, cancelled) {
+    minEnd = Math.max(minEnd, start + minimumLoopLength(model, rate));
     const a = Math.round(start / model.hop), seeds = [], firstB = Math.ceil(minEnd / model.hop), context = coarseContext(model);
     for (let b = firstB; b <= model.last; b++) {
       if (b % 64 === 0) { checkCancelled(cancelled); if (onProgress) onProgress(.35 + .4 * (b - firstB) / Math.max(1, model.last - firstB)); await tick(); }
@@ -288,7 +310,7 @@
     const model = await analyseLoopFeatures(channels, sampleRate, onProgress, cancelled, options);
     if (options.fixedStart !== undefined) {
       const chosen = await fixedStartCandidates(channels, sampleRate, model, options.fixedStart, options.fixedStart + minimumLoopLength(model, sampleRate), onProgress, cancelled);
-      if (!chosen.length) throw new Error('固定した A とつながる候補がありません。A を手前に戻すか、固定を外してください。');
+      if (!chosen.length) throw new Error('指定した長さで、固定した A とつながる候補がありません。A を手前に戻すか、固定を外すか、長さの条件を変えてください。');
       return chosen;
     }
     const minFrames = Math.ceil(minimumLoopLength(model, sampleRate) / model.hop), starts = new Set();
@@ -310,7 +332,7 @@
       seeds.push(...local); if (onProgress) onProgress(.35 + .4 * (i + 1) / ordered.length); await tick();
     }
     const chosen = await refineLoopSeeds(channels, sampleRate, model, seeds, undefined, 0, onProgress, cancelled);
-    if (!chosen.length) throw new Error('有効な候補がありません。手動で範囲を選んでください。');
+    if (!chosen.length) throw new Error('指定した長さを満たす候補がありません。長さの条件を変えるか、手動で範囲を選んでください。');
     return chosen;
   }
   async function detectLonger(channels, sampleRate, start, currentEnd, onProgress, cancelled, value) {
@@ -322,7 +344,7 @@
     try { model = await analyseLoopFeatures(channels, sampleRate, onProgress, cancelled, options); }
     catch (e) { if (/無音/.test(e.message)) throw new Error('A とつながる長めの候補が見つかりませんでした。'); throw e; }
     const chosen = await fixedStartCandidates(channels, sampleRate, model, start, minEnd, onProgress, cancelled);
-    if (!chosen.length) throw new Error('A とつながる長めの候補が見つかりませんでした。A は変えず、B を手動で調整できます。');
+    if (!chosen.length) throw new Error('指定した長さで A とつながる長めの候補が見つかりませんでした。A を手前に戻すか、長さの条件を変えるか、B を手動で調整してください。');
     return chosen;
   }
   function playbackPosition(elapsedFrames, start, end, seamCount = 0, gap = 0, startOffset = 0, loop = true) {
@@ -363,5 +385,5 @@
     }
     return buffer;
   }
-  return { integer, validateMetadata, validateLoop, parseCandidates, snapZero, seamStats, detectSimple, detectLonger, playbackPosition, encodeWav };
+  return { integer, validateMetadata, validateLoop, parseCandidates, snapZero, seamStats, crossfadeTail, detectSimple, detectLonger, playbackPosition, encodeWav };
 });
