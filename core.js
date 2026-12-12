@@ -58,6 +58,9 @@
     for (const channel of channels) jump = Math.max(jump, Math.abs(channel[start] - channel[end - 1]));
     return { jump, db: jump > 0 ? 20 * Math.log10(jump) : -Infinity };
   }
+  function mixSample(tail, preroll, weight) {
+    return (1 - weight) * tail + weight * preroll;
+  }
   function crossfadeTail(channels, start, end, frames, offset = 0, count = frames - offset) {
     if (!Array.isArray(channels) || !channels.length || channels.length > 2 || !(channels[0] instanceof Float32Array)) throw new Error('フェードにはモノラルかステレオの PCM が必要です。');
     const total = channels[0].length;
@@ -71,7 +74,7 @@
         const i = offset + j, weight = i / (frames - 1);
         const tail = channel[end - frames + i], preroll = channel[start - frames + i];
         if (!Number.isFinite(tail) || !Number.isFinite(preroll)) throw new Error('フェード区間に不正なサンプルがあります。');
-        output[j] = (1 - weight) * tail + weight * preroll;
+        output[j] = mixSample(tail, preroll, weight);
       }
       return output;
     });
@@ -105,9 +108,10 @@
   function checkDetectionInput(channels, sampleRate) {
     integer(sampleRate, 'sampleRate', 8000, 192000);
     if (!Array.isArray(channels) || !channels.length || channels.length > 2) throw new Error('音声はモノラルかステレオが必要です。');
+    if (!(channels[0] instanceof Float32Array)) throw new Error('音声データが正しくありません。');
     const total = channels[0].length;
-    if (total < sampleRate * 2) throw new Error('簡易検出には 2 秒以上の音声が必要です。短い音は手動で指定してください。');
-    if (total > sampleRate * 600 || total * channels.length * 4 > 256 * 1024 * 1024) throw new Error('簡易検出の上限は 10 分 / PCM 256 MiB です。');
+    if (total < sampleRate * 2) throw new Error('自動検出には 2 秒以上の音声が必要です。短い音は手動で指定してください。');
+    if (total > sampleRate * 600 || total * channels.length * 4 > 256 * 1024 * 1024) throw new Error('自動検出の上限は 10 分 / PCM 256 MiB です。');
     if (channels.some(c => !(c instanceof Float32Array) || c.length !== total)) throw new Error('チャンネル長・音声データが正しくありません。');
     return total;
   }
@@ -207,7 +211,7 @@
       const n = last - first + 1, scale = Math.max(.5, Math.sqrt(Math.max(0, square / n - (sum / n) ** 2)));
       for (let i = 0; i < count; i++) features[i * dimensions + d] /= scale;
     }
-    return { features, pitch, rms, threshold, first, last, hop, count, dimensions, total, options };
+    return { features, pitch, rms, threshold, first, last, hop, count, dimensions, total, options, down, factor };
   }
   function featureDistance(model, a, b, offsets, detail = false) {
     const { features, dimensions, count } = model;
@@ -304,6 +308,16 @@
     }
     return refineLoopSeeds(channels, rate, model, seeds, start, minEnd, onProgress, cancelled);
   }
+  function startFrames(model, minFrames, gridSize, onsetLimit) {
+    const starts = new Set();
+    const startStep = Math.max(1, Math.ceil((model.last - model.first - minFrames) / gridSize));
+    for (let a = model.first; a <= model.last - minFrames; a += startStep) starts.add(a);
+    const onsets = [], strength = i => model.features[i * model.dimensions + 12] + model.features[i * model.dimensions + 13];
+    for (let a = Math.max(1, model.first); a < model.last - minFrames; a++) if (strength(a) > .5 && strength(a) > strength(a - 1) && strength(a) >= strength(a + 1)) onsets.push(a);
+    onsets.sort((a, b) => strength(b) - strength(a)); const selectedOnsets = [];
+    for (const a of onsets) { if (selectedOnsets.every(x => Math.abs(x - a) > 8)) { starts.add(a); selectedOnsets.push(a); } if (selectedOnsets.length === onsetLimit) break; }
+    return [...starts].sort((a, b) => a - b);
+  }
   async function detectSimple(channels, sampleRate, onProgress, cancelled, value) {
     const options = detectionOptions(value), total = checkDetectionInput(channels, sampleRate);
     if (options.fixedStart !== undefined) integer(options.fixedStart, '固定するA', 0, total - 1);
@@ -313,14 +327,8 @@
       if (!chosen.length) throw new Error('指定した長さで、固定した A とつながる候補がありません。A を手前に戻すか、固定を外すか、長さの条件を変えてください。');
       return chosen;
     }
-    const minFrames = Math.ceil(minimumLoopLength(model, sampleRate) / model.hop), starts = new Set();
-    const startStep = Math.max(1, Math.ceil((model.last - model.first - minFrames) / 200));
-    for (let a = model.first; a <= model.last - minFrames; a += startStep) starts.add(a);
-    const onsets = [], strength = i => model.features[i * model.dimensions + 12] + model.features[i * model.dimensions + 13];
-    for (let a = Math.max(1, model.first); a < model.last - minFrames; a++) if (strength(a) > .5 && strength(a) > strength(a - 1) && strength(a) >= strength(a + 1)) onsets.push(a);
-    onsets.sort((a, b) => strength(b) - strength(a)); const selectedOnsets = [];
-    for (const a of onsets) { if (selectedOnsets.every(x => Math.abs(x - a) > 8)) { starts.add(a); selectedOnsets.push(a); } if (selectedOnsets.length === 80) break; }
-    const ordered = [...starts].sort((a, b) => a - b), seeds = [], context = coarseContext(model);
+    const minFrames = Math.ceil(minimumLoopLength(model, sampleRate) / model.hop);
+    const ordered = startFrames(model, minFrames, 200, 80), seeds = [], context = coarseContext(model);
     for (let i = 0; i < ordered.length; i++) {
       checkCancelled(cancelled); const a = ordered[i], local = [];
       if (model.rms[a] < model.threshold) continue;
@@ -345,6 +353,256 @@
     catch (e) { if (/無音/.test(e.message)) throw new Error('A とつながる長めの候補が見つかりませんでした。'); throw e; }
     const chosen = await fixedStartCandidates(channels, sampleRate, model, start, minEnd, onProgress, cancelled);
     if (!chosen.length) throw new Error('指定した長さで A とつながる長めの候補が見つかりませんでした。A を手前に戻すか、長さの条件を変えるか、B を手動で調整してください。');
+    return chosen;
+  }
+  // Cover the song at several lengths before spending time on PCM alignment.
+  // A quiet fade-in and a quiet fade-out can be spectrally very similar.
+  function quietEdges(model) {
+    const { first, last, rms, threshold } = model;
+    const levels = rms.slice(first, last + 1).sort();
+    const normal = Math.max(threshold, levels[Math.floor(levels.length * .65)] * .5);
+    const penalty = new Float32Array(rms.length);
+    for (let i = first; i <= last; i++) {
+      const left = Math.max(first, i - 7), right = Math.min(last, i + 7);
+      let energy = 0;
+      for (let k = left; k <= right; k++) energy += rms[k] ** 2;
+      penalty[i] = Math.max(0, 1 - Math.sqrt(energy / (right - left + 1)) / normal) ** 2;
+    }
+    return penalty;
+  }
+  const preciseContext = [-80, -60, -40, -27, -18, -12, -8, -5, -3, -2, -1, 0, 1, 2, 3, 5, 8, 12, 18, 27, 40, 60, 80];
+  async function preciseSeeds(model, minLength, quiet, onProgress, cancelled) {
+    const { first, last, rms, threshold, hop, options } = model;
+    const minFrames = Math.floor(minLength / hop), span = last - first;
+    const fixed = options.fixedStart !== undefined;
+    if (fixed && options.fixedStart + minLength > model.total) return [];
+    const starts = fixed ? [Math.round(options.fixedStart / hop)] : startFrames(model, minFrames, 360, 120);
+    if (fixed && !rms.subarray(Math.max(0, starts[0] - 4), starts[0] + 5).some(level => level >= threshold)) {
+      throw new Error('固定した A の周辺が無音です。音のある位置に A を移すか、固定を外してください。');
+    }
+    const context = coarseContext(model), seeds = [];
+    let nextYield = 0;
+    for (let i = 0; i < starts.length; i++) {
+      checkCancelled(cancelled);
+      if (Date.now() >= nextYield) {
+        if (onProgress) onProgress(.35 + .36 * i / starts.length);
+        await tick(); nextYield = Date.now() + 12;
+      }
+      const a = starts[i];
+      if (!fixed && rms[a] < threshold) continue;
+      const buckets = [[], [], [], [], []];
+      const firstB = fixed ? Math.floor((options.fixedStart + minLength) / hop) : a + minFrames;
+      for (let b = Math.min(firstB, model.count - 1); b <= last; b++) {
+        if (rms[b] < threshold) continue;
+        const fraction = (b - a) / span;
+        const local = buckets[fraction >= .9 ? 4 : Math.floor(fraction * 4)];
+        const error = featureDistance(model, a, b, context) + quiet[b] - .12 * fraction;
+        const limit = fixed ? 36 : 3;
+        if (local.length < limit || error < local[local.length - 1].error) retainSeed(local, { a, b, error }, 5, limit);
+      }
+      for (const bucket of buckets) seeds.push(...bucket);
+    }
+    for (let i = 0; i < seeds.length; i++) {
+      if (i % 512 === 0) {
+        checkCancelled(cancelled); if (onProgress) onProgress(.71 + .04 * i / seeds.length); await tick();
+      }
+      const seed = seeds[i], { a, b } = seed;
+      seed.error = featureDistance(model, a, b, preciseContext) + quiet[a] + quiet[b];
+      seed.coverage = (b - a) / span;
+    }
+    // Keep both the best musical matches and longer near-matches. Separate
+    // neighbouring points on the same diagonal of the similarity matrix.
+    const chosen = [];
+    for (const [bias, limit] of [[0, 40], [.32, 96]]) {
+      seeds.sort((x, y) => (x.error - y.error) - bias * (x.coverage - y.coverage));
+      // On long tracks, many repetitions of one phrase can crowd out
+      // every near-full-length option. Reserve a match per percentage band.
+      if (bias === 0) {
+        const longest = new Map();
+        for (const seed of seeds) {
+          const band = Math.floor(seed.coverage * 100);
+          if (band >= 90 && !longest.has(band)) longest.set(band, seed);
+        }
+        chosen.push(...longest.values());
+      }
+      for (const seed of seeds) {
+        if (chosen.every(x => Math.abs(x.a - seed.a) > 6 || Math.abs((x.b - x.a) - (seed.b - seed.a)) > 4)) chosen.push(seed);
+        if (chosen.length >= limit) break;
+      }
+    }
+    return chosen;
+  }
+  // Normalized squared difference is sensitive to phase AND gain. Compare
+  // the channels separately so opposite-polarity stereo isn't summed away.
+  function pcmError(channels, a, b, window, step) {
+    const from = -Math.min(a, window), to = Math.min(window, channels[0].length - b);
+    let diff = 0, power = 0;
+    for (const data of channels) for (let k = from; k < to; k += step) {
+      const x = data[a + k], y = data[b + k];
+      diff += (x - y) ** 2; power += x * x + y * y;
+    }
+    return power > 1e-9 ? diff / power : Infinity;
+  }
+  function alignEnd(channels, rate, model, a, roughB, minLength) {
+    const { down, factor, total, hop } = model;
+    const radius = model.options.fixedStart === undefined ? hop : 2 * hop;
+    const low = Math.max(a + minLength, roughB - radius), high = Math.min(total, roughB + radius);
+    if (low > high) return null;
+    const downA = Math.floor(a / factor), window = Math.round(.115 * rate / factor);
+    const peaks = [];
+    for (let b = Math.floor(low / factor); b <= Math.floor(high / factor); b++) {
+      const error = pcmError(down, downA, b, window, 3);
+      if (Number.isFinite(error) && (peaks.length < 3 || error < peaks[2].error)) {
+        retainSeed(peaks, { b, error }, 5, 3);
+      }
+    }
+    // A high-frequency signal can cancel exactly during decimation.
+    if (!peaks.length) peaks.push({ b: Math.floor(Math.max(low, Math.min(high, roughB)) / factor) });
+    let end, error = Infinity;
+    for (const peak of peaks) {
+      const center = a + (peak.b - downA) * factor;
+      for (let b = Math.max(low, center - factor); b <= Math.min(high, center + factor); b++) {
+        const cost = pcmError(channels, a, b, Math.round(rate * .115), 1);
+        if (cost < error) { error = cost; end = b; }
+      }
+    }
+    return end === undefined ? null : end;
+  }
+  // The final mixed sample is always A-1, so the jump at A alone says
+  // nothing about a fade. Measure cancellation and mismatched attacks inside
+  // the actual linear blend, in short blocks, including the weaker channel.
+  function fadeCost(channels, rate, a, b, frames) {
+    const block = Math.max(1, Math.min(Math.round(.012 * rate), Math.ceil(frames / 4)));
+    let lost = 0, envelope = 0, power = 0, worst = 0;
+    for (const data of channels) {
+      for (let pos = 0; pos < frames; pos += block) {
+        let x2 = 0, y2 = 0, mixed = 0, expected = 0;
+        const end = Math.min(frames, pos + block);
+        for (let i = pos; i < end; i++) {
+          const x = data[b - frames + i], y = data[a - frames + i], w = i / (frames - 1);
+          x2 += x * x; y2 += y * y;
+          mixed += mixSample(x, y, w) ** 2;
+          expected += (1 - w) * x * x + w * y * y;
+        }
+        const loss = Math.max(0, expected - mixed);
+        worst = Math.max(worst, loss / (expected + .00001 * (end - pos)));
+        lost += loss; envelope += (Math.sqrt(x2) - Math.sqrt(y2)) ** 2;
+        power += x2 + y2;
+      }
+    }
+    if (power < 1e-10) return Infinity;
+    // An abrupt gain ramp makes a short, poorly matched splice conspicuous.
+    const seconds = frames / rate;
+    return (4 * lost + envelope) / power * (1 + .018 / seconds) + .45 * worst + .18 * seconds;
+  }
+  function bestFade(channels, rate, a, b) {
+    const available = Math.min(a, b - a);
+    if (available < rate * .001) {
+      const match = waveformMatch(channels, rate, a, b);
+      return { fadeFrames: 0, fadeSeconds: 0, cost: match ? match.smoothError : Infinity };
+    }
+    let best = { cost: Infinity };
+    for (const ms of [1, 2, 4, 8, 12, 20, 32, 50, 80, 125, 200, 320, 500, 800]) {
+      if (rate * ms > available * 1000) break;
+      const frames = Math.round(rate * ms / 1000);
+      const cost = fadeCost(channels, rate, a, b, frames);
+      if (cost < best.cost) best = { cost, fadeSeconds: ms / 1000, fadeFrames: frames };
+    }
+    return best;
+  }
+  function preciseCandidate(channels, rate, model, seed, minLength, quiet) {
+    const { hop, total, count, first, last, options } = model;
+    const start = options.fixedStart ?? seed.a * hop;
+    const end = alignEnd(channels, rate, model, start, start + (seed.b - seed.a) * hop, minLength);
+    if (end === null) return null;
+    const length = end - start;
+    // Move both endpoints together to put the blend between attacks while
+    // preserving the sample-accurate period. Never move a pinned A.
+    let best = null;
+    for (const ms of options.fixedStart === undefined ? [0, -15, 15, -45, 45, -90, 90] : [0]) {
+      const a = start + Math.round(rate * ms / 1000), b = a + length;
+      if (a < 0 || b > total || (options.fixedStart === undefined && a < rate * .001)) continue;
+      const ia = Math.round(a / hop), ib = Math.min(count - 1, Math.round(b / hop));
+      if (options.fixedStart === undefined && (ia < first || model.rms[ia] < model.threshold)) continue;
+      if (ib > last || model.rms[ib] < model.threshold) continue;
+      const wave = pcmError(channels, a, b, Math.round(rate * .12), 1);
+      if (!Number.isFinite(wave)) continue;
+      const fade = bestFade(channels, rate, a, b);
+      if (!Number.isFinite(fade.cost)) continue;
+      const detail = featureDistance(model, ia, ib, preciseContext, true);
+      // A period between two 30 ms analysis frames can look like a misplaced
+      // drum hit. Trust sustained PCM agreement at the refined lag in that case.
+      const window = Math.round(rate * .65);
+      const context = Math.min(detail.error, pcmError(channels, a, b, window, Math.max(1, Math.floor(rate / 6000)))
+        + .1 * (1 - Math.min(window, a, total - b) / window));
+      const seam = .5 * wave + .5 * fade.cost;
+      const contextWeight = options.smoothSeam ? .38 : options.mode === 'melody' ? .72 : .6;
+      const error = contextWeight * context + (1 - contextWeight) * seam + quiet[ia] + quiet[ib];
+      if (!best || error < best.error) best = { loopStart: a, loopLength: length, error,
+        fadeFrames: fade.fadeFrames, fadeSeconds: fade.fadeSeconds, seamScore: 1 / (1 + seam),
+        bassScore: 1 / (1 + detail.bass), rhythmScore: 1 / (1 + detail.rhythm),
+        melodyScore: 1 / (1 + detail.melody), detectionMode: options.mode };
+    }
+    return best;
+  }
+  // A track already made up of complete, identical cycles can loop in
+  // full without any preroll. Verify the entire PCM before offering this.
+  async function wholeCycles(channels, model, results, cancelled) {
+    if (model.options.fixedStart > 0 || model.first > 0 || model.last < model.count - 1) return null;
+    const n = model.total, checked = new Set();
+    for (const result of results) {
+      const period = Math.min(result.loopLength, n - result.loopLength);
+      if (period <= 0 || n % period || checked.has(period)) continue;
+      checked.add(period);
+      let matches = true;
+      for (const channel of channels) {
+        for (let i = period; i < n; i++) {
+          if (Math.abs(channel[i] - channel[i - period]) > 1e-6) { matches = false; break; }
+          if (i % 1048576 === 0) { checkCancelled(cancelled); await tick(); }
+        }
+        if (!matches) break;
+      }
+      if (matches) return { ...result, loopStart: 0, loopLength: n, fadeFrames: 0, fadeSeconds: 0,
+        error: 0, bassScore: 1, rhythmScore: 1, melodyScore: 1, seamScore: 1 };
+    }
+    return null;
+  }
+  async function detectPrecise(channels, sampleRate, onProgress, cancelled, value) {
+    const options = detectionOptions(value), total = checkDetectionInput(channels, sampleRate);
+    if (options.fixedStart !== undefined) integer(options.fixedStart, '固定するA', 0, total - 1);
+    const model = await analyseLoopFeatures(channels, sampleRate, onProgress, cancelled, options);
+    const minimum = minimumLoopLength(model, sampleRate), quiet = quietEdges(model);
+    const seeds = await preciseSeeds(model, minimum, quiet, onProgress, cancelled);
+    const results = [];
+    let nextYield = 0;
+    for (let i = 0; i < seeds.length; i++) {
+      checkCancelled(cancelled);
+      if (Date.now() >= nextYield) {
+        if (onProgress) onProgress(.75 + .24 * i / seeds.length);
+        await tick(); nextYield = Date.now() + 12;
+      }
+      const result = preciseCandidate(channels, sampleRate, model, seeds[i], minimum, quiet);
+      if (result) results.push(result);
+    }
+    if (!results.length) throw new Error('指定した条件で継ぎ目を検出できませんでした。A の固定や長さの条件を見直してください。');
+    const full = await wholeCycles(channels, model, results, cancelled);
+    if (full) results.push(full);
+    // Prefer duration among comparable joins. A large mismatch cannot be
+    // offset by length alone. Keep the reported similarity independent of it.
+    const bestError = Math.min(...results.map(x => x.error));
+    const tolerance = options.smoothSeam ? .035 : .1;
+    const bias = options.lengthPreference === 'long' ? .2 : .15;
+    const span = (model.last - model.first + 1) * model.hop;
+    const rank = x => Math.max(0, x.error - bestError - tolerance) + .1 * x.error - bias * x.loopLength / span;
+    results.sort((x, y) => rank(x) - rank(y));
+    const chosen = [];
+    for (const { error, ...c } of results) {
+      if (chosen.every(x => Math.abs(x.loopStart - c.loopStart) > sampleRate * .3 || Math.abs(x.loopLength - c.loopLength) > sampleRate * .3)) {
+        chosen.push({ ...c, score: 1 / (1 + error) });
+      }
+      if (chosen.length === 8) break;
+    }
+    checkCancelled(cancelled); if (onProgress) onProgress(1);
     return chosen;
   }
   function playbackPosition(elapsedFrames, start, end, seamCount = 0, gap = 0, startOffset = 0, loop = true) {
@@ -385,5 +643,5 @@
     }
     return buffer;
   }
-  return { integer, validateMetadata, validateLoop, parseCandidates, snapZero, seamStats, crossfadeTail, detectSimple, detectLonger, playbackPosition, encodeWav };
+  return { integer, validateMetadata, validateLoop, parseCandidates, snapZero, seamStats, crossfadeTail, detectSimple, detectPrecise, detectLonger, playbackPosition, encodeWav };
 });

@@ -22,3 +22,6 @@
 
 /* Loop transition controls, v1.7 */
 .transition-controls{border-top:1px solid var(--line);padding:16px 24px;background:#f8faf9}.transition-fields{display:flex;align-items:center;flex-wrap:wrap;gap:9px}.transition-fields label,.transition-fields span{font-size:11px}.transition-fields select{width:180px;max-width:100%;padding:9px}.transition-fields input{width:86px;padding:9px}.transition-controls p{font-size:11px;line-height:1.7;margin:9px 0 0;color:#55736c}.transition-controls p.error{color:#bb443d}@media(max-width:600px){.transition-controls{padding:14px}.transition-fields select{width:180px}}
+
+/* Loop detection */
+.candidate-actions .button{flex:1;font-size:11px}.candidate-actions .primary{flex-basis:100%}.candidate-item .candidate-transition{color:var(--green);font-size:10px;font-weight:600}

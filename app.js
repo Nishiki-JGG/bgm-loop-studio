@@ -164,10 +164,14 @@
     }
     refreshPrompts(); readyControls(); updateCandidateSelection(); syncCue(); draw();
   }
-  function setBounds(start, end, message) {
+  function setBounds(start, end, message, suggestedFade) {
     C.validateLoop({ ...meta(), loopStart: start, loopLength: end - start });
-    if ((start !== state.start || end !== state.end) && !state.dragOrigin) recordHistory(snapshot());
-    stop(); state.start = start; state.end = end; state.renderCache = null; sync();
+    // No suggestion keeps the manual transition. Zero selects instant without losing the last editable duration.
+    const mode = suggestedFade === undefined ? state.transitionMode : suggestedFade === 0 ? 'instant' : 'crossfade';
+    const seconds = suggestedFade || state.fadeSeconds;
+    if (!state.dragOrigin && (start !== state.start || end !== state.end || mode !== state.transitionMode || seconds !== state.fadeSeconds)) recordHistory(snapshot());
+    stop(); state.start = start; state.end = end; state.transitionMode = mode; state.fadeSeconds = seconds;
+    state.renderCache = null; sync();
     if (message) status(message, 'success');
   }
   function recordHistory(previous) { state.undo.push(previous); if (state.undo.length > 100) state.undo.shift(); state.redo = []; }
@@ -341,7 +345,7 @@
     $('fileTitle').textContent = filename; $('fileDetail').textContent = synthetic ? '検証用の合成信号 · 曲の素材は含みません' : '展開済み PCM を編集しています · 元ファイルは変更しません';
     $('audioMeta').textContent = buffer.sampleRate.toLocaleString() + ' Hz · ' + buffer.numberOfChannels + ' ch · ' + formatTime(buffer.length);
     $('emptyWave').hidden = true; await makePeaks(); setView(0, buffer.length); sync(); renderCandidates();
-    status('読み込みました。「簡易検出」で候補を探すか、開始 A と終了 B を指定してください。', 'success');
+    status('読み込みました。「高精度検出」でループ位置とフェード時間を自動設定できます。', 'success');
   }
   async function loadFile(file) {
     if (!file || state.busy) return;
@@ -391,6 +395,9 @@
       $('playbackState').textContent = (mode === 'cue' ? (source.loop ? '▶ P から再生 → B で A に戻る' : '▶ P から末尾まで試聴（B 以降のためループなし）') : mode === 'intro' ? '▶ 最初から再生中（B で A に戻る）' : '↻ 中央の B → A を試聴中（各側 ' + (state.seamCount / rate).toFixed(3) + ' 秒・間に 0.3 秒の無音）') + (state.transitionMode === 'crossfade' ? ' · フェード' : ''); readyControls();
     } catch (err) { stop(); error(err); }
   }
+  function transitionLabel(seconds) {
+    return seconds === 0 ? '瞬時切替' : 'フェード ' + seconds.toFixed(3) + ' 秒';
+  }
   function updateCandidateSelection() {
     document.querySelectorAll('[data-candidate-point]').forEach(button => {
       const candidate = state.candidates[Number(button.dataset.index)]; if (!candidate) return;
@@ -402,13 +409,15 @@
       const c = state.candidates[Number(row.dataset.candidateIndex)];
       const a = c.loopStart === state.start, b = c.loopStart + c.loopLength === state.end;
       row.classList.toggle('current-a', a); row.classList.toggle('current-b', b);
-      row.querySelector('.candidate-state').textContent = a && b ? '✓ A・B とも一致' : a ? '✓ A が一致' : b ? '✓ B が一致' : '';
+      const matchesFade = c.fadeSeconds === undefined || c.fadeSeconds === (state.transitionMode === 'instant' ? 0 : state.fadeSeconds);
+      const both = matchesFade ? '✓ A・B とも一致' : '✓ A・B のみ一致';
+      row.querySelector('.candidate-state').textContent = a && b ? both : a ? '✓ A が一致' : b ? '✓ B が一致' : '';
     });
   }
   function renderCandidates() {
     $('candidateSettings').textContent = state.candidateSettings;
     const list = $('candidateList'); list.replaceChildren(); $('candidateCount').textContent = state.candidates.length;
-    if (!state.candidates.length) { const empty = document.createElement('p'); empty.className = 'quiet'; empty.textContent = 'まず「簡易検出」で候補を探しましょう。A と B は別々の候補から選べます。'; list.append(empty); return; }
+    if (!state.candidates.length) { const empty = document.createElement('p'); empty.className = 'quiet'; empty.textContent = '「高精度検出」で自然につながる長い区間を探しましょう。'; list.append(empty); return; }
     const counts = new Map();
     for (const c of state.candidates) for (const n of [c.loopStart, c.loopStart + c.loopLength]) counts.set(n, (counts.get(n) || 0) + 1);
     const groups = new Map([...counts.keys()].filter(n => counts.get(n) > 1).sort((a,b) => a-b).map((n,i) => [n,i]));
@@ -426,6 +435,10 @@
         positions.append(badge);
       }
       const note = document.createElement('small'); note.textContent = '長さ ' + formatTime(candidate.loopLength) + ' · 一致度 ' + (candidate.score === undefined ? '—' : candidate.score.toFixed(3));
+      if (candidate.fadeSeconds !== undefined) {
+        const fade = document.createElement('small'); fade.className = 'candidate-transition';
+        fade.textContent = transitionLabel(candidate.fadeSeconds); note.append(fade);
+      }
       if (candidate.bassScore !== undefined && candidate.rhythmScore !== undefined) {
         const detail = document.createElement('small'); detail.className = 'candidate-analysis';
         detail.textContent = '低音 ' + Math.round(candidate.bassScore * 100) + '% · リズム ' + Math.round(candidate.rhythmScore * 100) + '%' + (candidate.melodyScore === undefined ? '' : ' · 音高・和音 ' + Math.round(candidate.melodyScore * 100) + '%');
@@ -435,13 +448,15 @@
       for (const [point, label] of [['start', 'A だけ'], ['end', 'B だけ'], ['both', '両方']]) {
         const button = document.createElement('button'); button.textContent = label; button.type = 'button'; button.disabled = state.busy;
         button.dataset.index = index; if (point !== 'both') button.dataset.candidatePoint = point;
-        button.setAttribute('aria-label', '候補 ' + (index + 1) + ' の ' + label + 'を適用');
+        const suggestedFade = point === 'both' ? candidate.fadeSeconds : undefined;
+        const action = '候補 ' + (index + 1) + ' の ' + (suggestedFade === undefined ? label : 'A・B と' + transitionLabel(suggestedFade));
+        button.setAttribute('aria-label', action + 'を適用');
         button.addEventListener('click', () => {
           if (state.busy) return;
           const start = point === 'end' ? state.start : candidate.loopStart;
           const end = point === 'start' ? state.end : candidate.loopStart + candidate.loopLength;
           if (start >= end) { error(new Error('A は B より手前にしてください。反対側の位置を先に変更するか「両方」を選んでください。')); return; }
-          try { setBounds(start, end, '候補 ' + (index + 1) + ' の ' + label + 'を適用しました。'); } catch (err) { error(err); }
+          try { setBounds(start, end, action + 'を適用しました。', suggestedFade); } catch (err) { error(err); }
         }); actions.append(button);
       }
       row.append(title, positions, note, actions); list.append(row);
@@ -457,28 +472,45 @@
       else { C.validateLoop(parsed, expected); setBounds(parsed.loopStart, parsed.loopStart + parsed.loopLength, '保存したループ位置を復元しました。'); }
     } catch (err) { error(err); }
   }
-  async function detect(longer = false) {
+  async function detect(event) {
     if (state.busy) { state.cancel = true; return; }
-    if (!state.buffer) return;
+    if (!state.buffer || state.dragOrigin) return;
+    const button = event.currentTarget, label = button.textContent;
+    const longer = button.id === 'detectLonger', precise = button.id === 'detectPrecise';
     const settings = { mode: $('detectionMode').value, lengthPreference: $('lengthPreference').value, smoothSeam: $('detectSmooth').checked };
     if (!longer && $('detectFixedA').checked) settings.fixedStart = state.start;
     const modeName = { balance: 'バランス', rhythm: 'リズム・低音', melody: 'メロディ・和音' }[settings.mode];
     const settingName = modeName + ' · ' + { short: '短め', standard: '標準の長さ', long: '長め' }[settings.lengthPreference] + (longer || settings.fixedStart !== undefined ? ' · A 固定' : '') + (settings.smoothSeam ? ' · 滑らかさ優先' : '');
-    state.busy = true; state.cancel = false; stop(); readyControls(); $('detect').disabled = false; $('detect').textContent = '中止'; $('detectProgress').hidden = false; $('detectProgress').value = 0; status(modeName + ' で曲の特徴を調べています…');
+    state.busy = true; state.cancel = false; stop();
+    button.disabled = false; button.textContent = '中止';
+    $('detectProgress').hidden = false; $('detectProgress').value = 0;
+    const stages = [
+      modeName + ' で曲の特徴を調べています…',
+      precise ? '曲の流れが自然につながる長い区間を探しています…' : modeName + ' の流れが似た区間を探しています…',
+      precise ? '波形とフェード時間を比べて継ぎ目を調整しています…' : '元のサンプルで継ぎ目を細かく調整しています…'
+    ];
     try {
       meta(); let stage = -1;
       const progress = value => {
         $('detectProgress').value = value;
         const next = value < .35 ? 0 : value < .75 ? 1 : 2;
-        if (next !== stage) { stage = next; status([modeName + ' で曲の特徴を調べています…', modeName + ' の流れが似た区間を探しています…', '元のサンプルで継ぎ目を細かく調整しています…'][stage]); }
+        if (next !== stage) { stage = next; status(stages[stage]); }
       };
-      const result = longer ? await C.detectLonger(state.channels, state.buffer.sampleRate, state.start, state.end, progress, () => state.cancel, settings) : await C.detectSimple(state.channels, state.buffer.sampleRate, progress, () => state.cancel, settings);
+      progress(0);
+      const find = precise ? C.detectPrecise : C.detectSimple;
+      const result = longer
+        ? await C.detectLonger(state.channels, state.buffer.sampleRate, state.start, state.end, progress, () => state.cancel, settings)
+        : await find(state.channels, state.buffer.sampleRate, progress, () => state.cancel, settings);
       if (state.cancel) throw new Error('検出を中止しました。');
-      state.candidates = result; state.candidateSettings = settingName; renderCandidates();
-      if (longer) setBounds(state.start, result[0].loopStart + result[0].loopLength, 'A はそのまま、より先の B に延ばしました。継ぎ目を試聴してください。');
+      state.candidates = result; state.candidateSettings = label + ' · ' + settingName; renderCandidates();
+      const best = result[0];
+      if (precise) {
+        const message = '候補 1 を自動設定しました（長さ ' + formatTime(best.loopLength) + ' · ' + transitionLabel(best.fadeSeconds) + '）。継ぎ目を試聴してください。';
+        setBounds(best.loopStart, best.loopStart + best.loopLength, message, best.fadeSeconds);
+      } else if (longer) setBounds(state.start, best.loopStart + best.loopLength, 'A はそのまま、より先の B に延ばしました。継ぎ目を試聴してください。');
       else status('簡易候補を ' + state.candidates.length + ' 件作成しました。A だけ・B だけ・両方を選べます。', 'success');
     } catch (err) { error(err); }
-    finally { state.busy = false; $('detect').textContent = '簡易検出'; $('detectProgress').hidden = true; readyControls(); }
+    finally { state.busy = false; button.textContent = label; $('detectProgress').hidden = true; readyControls(); }
   }
   function download(data, filename, type) { const blob = new Blob([data], { type }); const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = filename; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 10000); }
   async function exportFile(kind) {
@@ -600,7 +632,7 @@
   $('volume').addEventListener('input', () => { if (state.gain) state.gain.gain.setTargetAtTime(Number($('volume').value), state.audioContext.currentTime, 0.01); });
   $('seamSeconds').addEventListener('change', () => { if (state.playing === 'seam') play('seam'); });
   $('candidateFile').addEventListener('change', async event => { await importJson(event.target.files[0], true); event.target.value = ''; }); $('loopFile').addEventListener('change', async event => { await importJson(event.target.files[0], false); event.target.value = ''; });
-  $('detect').addEventListener('click', () => detect(false)); $('detectLonger').addEventListener('click', () => detect(true));
+  for (const id of ['detectPrecise', 'detect', 'detectLonger']) $(id).addEventListener('click', detect);
   $('exportAudio').addEventListener('click', () => exportFile($('exportFormat').value)); $('exportFormat').addEventListener('change', refreshPrompts);
   $('undo').addEventListener('click', () => historyMove(false)); $('redo').addEventListener('click', () => historyMove(true)); $('exportWav').addEventListener('click', () => exportFile('wav')); $('exportPcm').addEventListener('click', () => exportFile('pcm')); $('exportJson').addEventListener('click', () => exportFile('json'));
   $('loadSynthetic').addEventListener('click', async () => { state.busy = true; readyControls(); try { const rate = Number($('decodeRate').value), buffer = new AudioBuffer({ length: rate * 8, numberOfChannels: 2, sampleRate: rate }); for (let ch = 0; ch < 2; ch++) { const data = buffer.getChannelData(ch); for (let i = 0; i < data.length; i++) data[i] = 0.28 * Math.sin(2 * Math.PI * (ch ? 330 : 220) * i / rate) * (0.7 + 0.3 * Math.sin(2 * Math.PI * 2 * i / rate)); } await adopt(buffer, 'synthetic-check.wav', true); setBounds(rate * 2, rate * 6, '合成信号です。2 秒 → 6 秒のループを設定しました。'); } catch (err) { error(err); } finally { state.busy = false; readyControls(); } });
@@ -612,11 +644,11 @@
   function animate() { if (state.source) { const p = currentPosition(); if (state.playing === 'seam') { if (p.phase !== state.seamPhase && p.phase !== 'gap') { state.seamPhase = p.phase; if (performance.now() >= manualViewUntil) { if (p.phase === 'tail') setView(state.end - state.seamCount * 1.15, state.end + state.seamCount * 0.15); else setView(state.start - state.seamCount * 0.15, state.start + state.seamCount * 1.15); } } drawSeam(p); } else if (performance.now() >= manualViewUntil && (p.sample < state.viewStart || p.sample > state.viewEnd)) { const width = state.viewEnd - state.viewStart; setView(p.sample - width * 0.15, p.sample + width * 0.85); } draw(); } requestAnimationFrame(animate); }
   const help = {
     waveform: ['波形の拡大と左右移動', 'ホイールでマウス位置を中心に拡大・縮小します。拡大した波形は、左右ボタン、下の「表示位置」スライダー、Shift＋ホイール、トラックパッドの横スクロールで移動できます。Alt＋ドラッグ、マウスの中ボタンでのドラッグも使えます。A / B / P と変更履歴は動きません。\n\n左右ボタンは表示幅の4分の1ずつ移動します。全体表示では左右に動かせないためボタンとスライダーは無効です。再生中に左右へ移動すると、再生位置への自動追従を5秒間止めます。'],
-    transition: ['つなぎ方・フェードの注意点', '「瞬時に切り替え」は元の音で B → A を繰り返します。「フェードでつなぐ」は B 直前の指定秒数に A 直前の同じ長さの音を重ね、B 側を小さくしながら A 側を大きくします。最後は A 直前の音になり、その次に A を再生します。線形フェードで、2つの音のゲインの合計は常に1です。\n\n注意点\n・A より前に重ねる音が必要です。A=0 では使えません。フェードは A より前の長さ、またはループ本体の長さの短い方が上限。最低 0.001 秒です。範囲が足りない場合は再生・保存を止め、A/Bや秒数の見直しを案内します。自動で短くしたり瞬時切替に変えたりはしません。\n・ドラムがずれると二重打音に聞こえます。ベースや持続音の位相が合わないと音が薄くなることもあります。フェードでテンポ・拍・和音の不一致が直るわけではありません。短い秒数から、継ぎ目を数回試聴して調整してください。\n・A 直前が一度だけのイントロでも、その部分が毎周 B の手前に混ざります。元の波形には淡い紫色で加工する区間を表示。継ぎ目の拡大波形と試聴は加工後の音です。フェードが前後の試聴秒数より長い場合、試聴区間をフェード全体が入る長さに広げます。\n\n保存と再編集\n・選択したつなぎ方を P から再生／最初から再生／継ぎ目試聴と、OGG・Opus・WAV の保存に同じように反映します。フェードは保存音声へ書き込むので、ゲーム側で追加のフェードは不要です。A/B、総サンプル数、JSONの形式は変わりません。\n・元の音は保持しています。瞬時切替へ戻せば、元の音で再生・保存できます。つなぎ方と秒数もアンドゥできます。\n・検出用の展開 PCM WAV だけは未加工で保存します。候補検出にはこちらを使用してください。\n・ループ JSON にはフェード設定は保存しません。加工済み音声を読み直すと瞬時切替になります。そのままループさせれば保存時のフェードが鳴ります。再びフェードを選ぶと加工が二重になります。元の曲から再編集する場合は秒数も設定し直してください。'],
+    transition: ['つなぎ方・フェードの注意点', '「瞬時に切り替え」は元の音で B → A を繰り返します。「フェードでつなぐ」は B 直前の指定秒数に A 直前の同じ長さの音を重ね、B 側を小さくしながら A 側を大きくします。最後は A 直前の音になり、その次に A を再生します。線形フェードで、2つの音のゲインの合計は常に1です。\n\n注意点\n・A より前に重ねる音が必要です。A=0 では使えません。フェードは A より前の長さ、またはループ本体の長さの短い方が上限。最低 0.001 秒です。範囲が足りない場合は再生・保存を止め、A/Bや秒数の見直しを案内します。手動で位置を変えても、フェード時間やつなぎ方はそのままです。「高精度検出」では、候補に合わせてフェード時間や瞬時切替を自動設定します。\n・ドラムがずれると二重打音に聞こえます。ベースや持続音の位相が合わないと音が薄くなることもあります。フェードでテンポ・拍・和音の不一致が直るわけではありません。短い秒数から、継ぎ目を数回試聴して調整してください。\n・A 直前が一度だけのイントロでも、その部分が毎周 B の手前に混ざります。元の波形には淡い紫色で加工する区間を表示。継ぎ目の拡大波形と試聴は加工後の音です。フェードが前後の試聴秒数より長い場合、試聴区間をフェード全体が入る長さに広げます。\n\n保存と再編集\n・選択したつなぎ方を P から再生／最初から再生／継ぎ目試聴と、OGG・Opus・WAV の保存に同じように反映します。フェードは保存音声へ書き込むので、ゲーム側で追加のフェードは不要です。A/B、総サンプル数、JSONの形式は変わりません。\n・元の音は保持しています。瞬時切替へ戻せば、元の音で再生・保存できます。つなぎ方と秒数もアンドゥできます。\n・検出用の展開 PCM WAV だけは未加工で保存します。候補検出にはこちらを使用してください。\n・ループ JSON にはフェード設定は保存しません。加工済み音声を読み直すと瞬時切替になります。そのままループさせれば保存時のフェードが鳴ります。再びフェードを選ぶと加工が二重になります。元の曲から再編集する場合は秒数も設定し直してください。'],
     cue: ['再生開始位置 P', '青い P は試聴を始める位置です。A/B とは別に、波形の下の帯をクリック・ドラッグして指定します。数値欄、先頭へ/Aへ、帯にフォーカスして左右キー（Shiftで10サンプル）、Home/Endでも移動できます。Pを表示で現在の倍率のままその位置へ移動します。\n\n「P から再生」は P から始まり、B に来たら A に戻ります。P が B 以降なら末尾まで一度だけ試聴します。「最初から再生」は常に曲の先頭からです。赤紫の線は現在の再生位置、青い点線と下のPは設定した再生開始位置を示します。\n\nP は試聴専用で、ループタグやJSON、書き出す音には影響しません。P の変更もアンドゥできます。別の曲を読むと先頭に戻ります。'],
-    candidateJson: ['候補 JSON とは？', 'ふだんは「簡易検出」を使えば、この画面だけで候補を探せます。\n\n候補 JSON は、外部の PyMusicLooper で解析した開始・終了の候補を取り込むための機能です。\n1.「検出用の展開 PCM WAV」を保存します。\n2. ページ下部の CLI をダウンロードし、README の detect コマンドで解析します。\n3. 作成された candidates.json をここで開きます。\n\n曲 ID・サンプルレート・総サンプル数が現在の曲と一致する必要があります。「ループ JSON」は確定済みの位置を保存する別のファイルで、「保存したループ JSON を復元」から開きます。'],
-    detection: ['候補を選ぶ・検出設定', '評価モード\n・バランス：低音・リズム・音高と和音を総合比較。迷ったらこれ。\n・リズム・低音重視：ドラムの打音タイミングとベースの動きを優先。\n・メロディ・和音重視：鳴っている音の高さや和音の流れを優先。主旋律だけを分離する機能ではありません。\n\n長さの条件\n標準は曲全体の4分の1以上、長めは半分以上の区間だけを候補にします。曲全体は読込後の総サンプル数を基準にし、無音部分も含みます。短めは短い繰り返しも含めて探します。長い候補がない場合に短い区間で代用することはありません。Aの固定で残りが足りない場合は、Aを手前へ戻すか固定を外すか、長さの条件を変えてください。拍や小節の数を指定する機能ではありません。\n\n詳細設定\n「現在の A を固定」は、A を 1 サンプルも動かさず B の候補を探します。通常の検出は候補一覧だけを更新するので、B は選んで適用してください。\n「継ぎ目の滑らかさ優先」は、波形の段差や音量差を重く評価します。持続音や環境音で試してください。音を加工したりフェードを足したりはしません。\n設定を変えたら、もう一度「簡易検出」。既存の候補には検出に使った設定を表示します。設定変更だけでは A/B/P は変わりません。\n\n前後約 1.8 秒の特徴を比べ、最後に元サンプルで細かく調整します。一致度や % は正しくつながる確率ではないため、継ぎ目を試聴してください。\n\n「A だけ」「B だけ」は反対側を変えずに選べ、「両方」で範囲を適用。✓ は現在の位置、同じ共通番号・色は同じサンプル位置です。A は緑、B はオレンジ、両方一致の枠は紫。\n\n「もっと長め」は、選択中の設定で常に A を固定し、今の B より先を探して一番の B を適用します。ほかの候補の B も選べます。アンドゥで元へ戻せます。'],
-    history: ['アンドゥ / リドゥ', 'A/B/P の変更と、つなぎ方・フェード秒数の変更を最大 100 回戻せます。候補適用、もっと長め、数値入力、±、ゼロ交差、JSON の位置復元、ドラッグが対象です。ドラッグは一回の操作として戻ります。新しく位置やつなぎ方を変更するとリドゥは消えます。別の曲を読み込むと履歴をリセットします。\n\nCtrl+Z で戻す、Ctrl+Y または Ctrl+Shift+Z でやり直す（Mac は ⌘）。入力欄の編集中はブラウザの文字編集を優先します。曲 ID、表示倍率、音量、保存済みファイルは履歴の対象外です。'],
+    candidateJson: ['候補 JSON とは？', '「高精度検出」「簡易検出」は、この画面だけで候補を探せます。\n\n候補 JSON は、外部の PyMusicLooper で解析した開始・終了の候補を取り込むための機能です。\n1.「検出用の展開 PCM WAV」を保存します。\n2. ページ下部の CLI をダウンロードし、README の detect コマンドで解析します。\n3. 作成された candidates.json をここで開きます。\n\n曲 ID・サンプルレート・総サンプル数が現在の曲と一致する必要があります。「ループ JSON」は確定済みの位置を保存する別のファイルで、「保存したループ JSON を復元」から開きます。'],
+    detection: ['候補を選ぶ・検出設定', '高精度検出\n曲の流れとフェードで重なる音を比べ、自然につながる候補のうち、できるだけ長い区間を優先します。候補 1 の A・B とつなぎ方、フェード時間をまとめて設定します。先頭から自然に繰り返せる場合や、固定した A の前に 0.001 秒分の音がない場合は瞬時切替になります。P は動きません。アンドゥでまとめて戻せます。\n\n簡易検出\n候補の一覧だけを更新します。A・B やつなぎ方は変わりません。\n\n評価モード\n・バランス：低音・リズム・音高と和音を総合比較。迷ったらこれ。\n・リズム・低音重視：ドラムの打音タイミングとベースの動きを優先。\n・メロディ・和音重視：鳴っている音の高さや和音の流れを優先。主旋律だけを分離する機能ではありません。\n\n長さの条件\n標準は曲全体の4分の1以上、長めは半分以上の区間だけを候補にします。曲全体は読込後の総サンプル数を基準にし、無音部分も含みます。短めは短い繰り返しも含めて探します。長い候補がない場合に短い区間で代用することはありません。Aの固定で残りが足りない場合は、Aを手前へ戻すか固定を外すか、長さの条件を変えてください。拍や小節の数を指定する機能ではありません。\n\n詳細設定\n「現在の A を固定」は、A を 1 サンプルも動かさず B の候補を探します。\n「継ぎ目の滑らかさ優先」は、波形や音量の違いを重く評価します。持続音や環境音で試してください。\n設定を変えたら、もう一度検出してください。候補には検出に使った設定を表示します。設定変更だけでは A/B/P は変わりません。\n\n継ぎ目前後の特徴を比べ、元サンプルで細かく調整します。一致度や % は正しくつながる確率ではないため、継ぎ目を試聴してください。\n\n「両方」は A・B と、候補に表示されたつなぎ方とフェード時間を適用します。「A だけ」「B だけ」は反対側の位置とフェード設定を変えません。✓ は現在の位置、同じ共通番号・色は同じサンプル位置です。A は緑、B はオレンジ、両方一致の枠は紫。\n\n「もっと長め」は、選択中の設定で常に A を固定し、今の B より先を探して一番の B を適用します。ほかの候補の B も選べます。アンドゥで元へ戻せます。'],
+    history: ['アンドゥ / リドゥ', 'A/B/P の変更と、つなぎ方・フェード秒数の変更を最大 100 回戻せます。高精度検出の自動設定、候補適用、もっと長め、数値入力、±、ゼロ交差、JSON の位置復元、ドラッグが対象です。ドラッグは一回の操作として戻ります。新しく位置やつなぎ方を変更するとリドゥは消えます。別の曲を読み込むと履歴をリセットします。\n\nCtrl+Z で戻す、Ctrl+Y または Ctrl+Shift+Z でやり直す（Mac は ⌘）。入力欄の編集中はブラウザの文字編集を優先します。曲 ID、表示倍率、音量、保存済みファイルは履歴の対象外です。'],
     snap: ['ゼロ交差への吸着', '波形がゼロを横切る近くの位置に A/B を寄せ、突然の段差によるクリック音を減らします。ドラッグの吸着はチェックで切り替えられます。± と数値入力は 1 サンプル単位で指定できます。ステレオや残響のある曲ではゼロ交差だけで自然につながるとは限らないので、必ず試聴してください。'],
     seam: ['継ぎ目を試聴', 'B の直前 → A の直後をつなげて繰り返します。選択したつなぎ方（瞬時切替/フェード）を試聴します。「前後」で各側の秒数を選びます。フェードがそれより長いときはフェード全体が入るように広げます。拡大波形の中央が B → A の継ぎ目で、赤紫の線が現在位置です。各回の間に 0.3 秒の無音を置きます。この無音と試聴区間の外端の短いフェードは書き出しには入りません。'],
     sampleRate: ['展開レート', '読み込み時に音声をこのサンプルレートへ変換します。位置の数値は展開後の音声に対する値です。変更後は曲を読み直す必要があります。Opus で保存する場合は 48,000 Hz を選んでから読み込んでください。'],
