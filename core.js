@@ -116,7 +116,13 @@
     return total;
   }
   function checkCancelled(cancelled) { if (cancelled && cancelled()) throw new Error('検出を中止しました。'); }
-  function fftPower(real, imag, reverse, cosine, sine) {
+  function fftPlan(size) {
+    const reverse = new Uint32Array(size), cosine = new Float64Array(size / 2), sine = new Float64Array(size / 2);
+    for (let i = 1; i < size; i++) reverse[i] = (reverse[i >> 1] >> 1) | ((i & 1) * (size / 2));
+    for (let i = 0; i < size / 2; i++) { cosine[i] = Math.cos(2 * Math.PI * i / size); sine[i] = Math.sin(2 * Math.PI * i / size); }
+    return { reverse, cosine, sine };
+  }
+  function fftPower(real, imag, { reverse, cosine, sine }) {
     const n = real.length;
     for (let i = 0; i < n; i++) if (reverse[i] > i) { const v = real[i]; real[i] = real[reverse[i]]; real[reverse[i]] = v; }
     imag.fill(0);
@@ -129,7 +135,7 @@
       }
     }
   }
-  async function analyseLoopFeatures(channels, rate, onProgress, cancelled, options) {
+  async function analyseLoopFeatures(channels, rate, onProgress, cancelled, options, withBeats = false) {
     const total = checkDetectionInput(channels, rate), factor = Math.max(1, Math.floor(rate / 8000));
     const hop = Math.round(rate * .03), size = 1024, dimensions = featureWeights.length, count = Math.ceil(total / hop);
     const features = new Float32Array(count * dimensions), pitch = new Float32Array(count * 18), rms = new Float32Array(count), sampleCounts = new Uint32Array(count);
@@ -153,9 +159,15 @@
     // Full-rate block energy keeps high hats/noise above the spectral analysis Nyquist visible.
     for (let i = 0; i < count; i++) rms[i] = Math.sqrt(rms[i] / Math.max(1, sampleCounts[i]));
     const real = new Float64Array(size), imag = new Float64Array(size), window = new Float64Array(size);
-    const reverse = new Uint16Array(size), cosine = new Float64Array(size / 2), sine = new Float64Array(size / 2);
-    for (let i = 0; i < size; i++) { let x = i, r = 0; for (let b = 0; b < 10; b++) { r = r * 2 + (x & 1); x >>= 1; } reverse[i] = r; window[i] = .5 - .5 * Math.cos(2 * Math.PI * i / (size - 1)); }
-    for (let i = 0; i < size / 2; i++) { cosine[i] = Math.cos(2 * Math.PI * i / size); sine[i] = Math.sin(2 * Math.PI * i / size); }
+    const plan = fftPlan(size);
+    for (let i = 0; i < size; i++) window[i] = .5 - .5 * Math.cos(2 * Math.PI * i / (size - 1));
+    // Reuse the stereo power spectrum. Only precise detection needs onset
+    // strength, bass energy and the 120–1600 Hz attack spectrum.
+    const hzPerBin = rate / factor / size, lowBin = Math.ceil(120 / hzPerBin);
+    const bins = Math.ceil(1600 / hzPerBin) - lowBin;
+    const previous = new Float64Array(size / 2 + 1);
+    const pulse = withBeats ? { flux: new Float32Array(count), bass: new Float32Array(count),
+      timbre: new Float32Array(count * bins), bins } : null;
     const edges = [25, 45, 65, 90, 125, 180, 260, 500, 1000, 2000, 3500, rate / factor / 2 + 1];
     const bands = new Int8Array(size / 2 + 1); bands.fill(-1);
     for (let k = 1; k <= size / 2; k++) { const hz = k * rate / factor / size; for (let b = 0; b < 11; b++) if (hz >= edges[b] && hz < edges[b + 1]) { bands[k] = b; break; } }
@@ -165,13 +177,24 @@
       const powers = new Float64Array(11), spectrum = new Float64Array(size / 2 + 1), center = Math.round(frame * hop / factor);
       for (const channel of down) {
         for (let j = 0; j < size; j++) { const pos = center + j - size / 2, value = pos >= 0 && pos < channel.length ? channel[pos] : 0; real[j] = value * window[j]; }
-        fftPower(real, imag, reverse, cosine, sine);
+        fftPower(real, imag, plan);
         for (let k = 1; k <= size / 2; k++) {
           spectrum[k] += (real[k] ** 2 + imag[k] ** 2) / (size * size * channels.length);
         }
       }
       let peakPower = 0;
       for (let k = 1; k <= size / 2; k++) { if (bands[k] >= 0) powers[bands[k]] += spectrum[k]; peakPower = Math.max(peakPower, spectrum[k]); }
+      if (pulse) {
+        let flux = 0;
+        for (let k = 1; k <= size / 2; k++) {
+          const magnitude = Math.sqrt(spectrum[k]), log = Math.log1p(size * magnitude);
+          flux += Math.max(0, log - previous[k]);
+          previous[k] = log;
+          if (k >= lowBin && k < lowBin + bins) pulse.timbre[frame * bins + k - lowBin] = magnitude;
+        }
+        pulse.flux[frame] = frame ? flux / (size / 2) : 0;
+        pulse.bass[frame] = Math.sqrt(powers[0] + powers[1] + powers[2] + powers[3]);
+      }
       // Interpolated spectral peaks -> pitch classes plus octave/register distribution.
       // This is a mixed-audio harmonic fingerprint, not a separated melody track.
       const pitchOffset = frame * 18;
@@ -211,7 +234,7 @@
       const n = last - first + 1, scale = Math.max(.5, Math.sqrt(Math.max(0, square / n - (sum / n) ** 2)));
       for (let i = 0; i < count; i++) features[i * dimensions + d] /= scale;
     }
-    return { features, pitch, rms, threshold, first, last, hop, count, dimensions, total, options, down, factor };
+    return { features, pitch, rms, threshold, first, last, hop, count, dimensions, total, options, down, factor, pulse };
   }
   function featureDistance(model, a, b, offsets, detail = false) {
     const { features, dimensions, count } = model;
@@ -370,6 +393,147 @@
     }
     return penalty;
   }
+  // Locate a recurring pulse in the *changes* of the spectrum. Padding and
+  // sub-bin interpolation matter over a loop hundreds of beats long.
+  function estimateBeat(model, rate) {
+    const { flux } = model.pulse, fps = rate / model.hop;
+    if (flux.length < fps * 8) return null;
+    const n = 2 ** Math.ceil(Math.log2(flux.length * 8));
+    const re = new Float64Array(n), im = new Float64Array(n);
+    const sum = flux.reduce((total, x) => total + x, 0), mean = sum / flux.length;
+    if (mean < 1e-6) return null;
+    for (let i = 0; i < flux.length; i++) re[i] = flux[i] - mean;
+    fftPower(re, im, fftPlan(n));
+    const resolution = fps * 60 / n, from = Math.ceil(70 / resolution), to = Math.floor(175 / resolution);
+    const band = new Float64Array(to - from + 1);
+    let best = 0;
+    for (let i = 0; i < band.length; i++) {
+      band[i] = Math.hypot(re[from + i], im[from + i]);
+      if (band[i] > band[best]) best = i;
+    }
+    const peak = band[best], left = band[best - 1] ?? peak, right = band[best + 1] ?? peak;
+    const shift = .5 * (left - right) / (left + right - 2 * peak || 1);
+    let bpm = (from + best + shift) * resolution;
+    // A subdivision can be louder than the beat itself. Prefer half time
+    // only if it is also a spectral peak and the accents repeat better.
+    const correlation = tempo => {
+      const lag = Math.round(fps * 60 / tempo);
+      let dot = 0, power = 0;
+      for (let i = lag; i < flux.length; i++) {
+        const x = flux[i] - mean, y = flux[i - lag] - mean;
+        dot += x * y; power += x * x + y * y;
+      }
+      return 2 * dot / Math.max(1e-12, power);
+    };
+    const half = Math.round(bpm / (2 * resolution)) - from;
+    if (half >= 0 && band[half] > peak * .5 && correlation(bpm / 2) > correlation(bpm) + .25) bpm /= 2;
+    const contrast = peak / Math.max(1e-9, band.sort()[Math.floor(band.length / 2)]);
+    // A single isolated hit, stationary tone or drifting tempo is not a grid.
+    if (peak / sum < .055 || contrast < 4 || flux.length * bpm < fps * 60 * 12 || correlation(bpm) < .15) return null;
+    return { bpm, period: rate * 60 / bpm };
+  }
+  // Attack time is earlier than the peak in the 30 ms bass envelope.
+  // Find the steepest 4 ms rise of high-frequency energy in the original PCM.
+  function attackSample(channels, rate, peak) {
+    const ms = Math.round(peak * 1000 / rate), start = Math.max(0, ms - 110);
+    const slopes = new Float64Array(ms - start);
+    for (let j = 0; j < slopes.length; j++) {
+      const from = Math.max(1, Math.round((start + j) * rate / 1000));
+      const to = Math.round((start + j + 1) * rate / 1000);
+      let power = 0;
+      for (const data of channels) for (let i = from; i < to; i++) power += (data[i] - data[i - 1]) ** 2;
+      slopes[j] = Math.log(1e-4 + Math.sqrt(power / ((to - from) * channels.length)));
+    }
+    let rise = 0, position = 0;
+    for (let j = 4; j <= slopes.length - 8; j++) {
+      let diff = 0;
+      for (let k = 0; k < 4; k++) diff += slopes[j + k] - slopes[j - 4 + k];
+      if (diff > rise) { rise = diff; position = start + j; }
+    }
+    return rise > 1 ? Math.round(position * rate / 1000) : null;
+  }
+  // At each of the eight preceding and following beats, allow a little
+  // human timing variation. Ignore unavailable beats at the ends of the file.
+  function beatMatch(model, a, b) {
+    const { period, flux } = model.pulse, { hop, count } = model;
+    let dot = 0, energy = 0, available = 0;
+    for (let k = -8; k <= 8; k++) {
+      const i = Math.round((a + k * period) / hop), j = Math.round((b + k * period) / hop);
+      if (i < 1 || j >= count - 1) continue;
+      const x = Math.max(flux[i - 1], flux[i], flux[i + 1]);
+      const y = Math.max(flux[j - 1], flux[j], flux[j + 1]);
+      dot += x * y; energy += x * x + y * y;
+      available++;
+    }
+    const rhythm = 2 * dot / Math.max(1e-12, energy);
+    const beats = (b - a) / period, nearest = Math.round(beats);
+    const drift = Math.abs(beats - nearest);
+    // Meter is unknown: prefer complete groups, but never impose 4/4.
+    const group = nearest % 4 === 0 || nearest % 3 === 0 ? 0 : .08;
+    return { rhythm, drift, group, coverage: available / 17 };
+  }
+  function attackProfile(model, sample, low) {
+    const { hop, count, pulse } = model, { bass, period, timbre, bins } = pulse;
+    const at = Math.round(sample / hop), span = Math.round(8 * period / hop);
+    const from = Math.max(0, at - span), to = Math.min(count, at + 7);
+    let quiet = 0;
+    for (let i = from; i < at - 2; i++) if (bass[i] < low) quiet++;
+    const color = new Float32Array(bins);
+    for (let i = at; i < to; i++) for (let j = 0; j < bins; j++) color[j] += timbre[i * bins + j];
+    const norm = Math.sqrt(color.reduce((sum, x) => sum + x * x, 0));
+    if (norm) for (let j = 0; j < bins; j++) color[j] /= norm;
+    return { sample, color, release: quiet / (span - 2), level: (bass[at + 1] + bass[at + 2]) / 2 };
+  }
+  // A return from a break may be an excellent musical join even when the
+  // actual instruments differ. Search these pairs independently so a short
+  // waveform comparison cannot eliminate them before ranking.
+  async function beatSeeds(channels, rate, model, minimum, onProgress, cancelled) {
+    const { options, hop, first, last, pulse } = model;
+    const estimate = estimateBeat(model, rate);
+    if (!estimate) return [];
+    Object.assign(pulse, estimate);
+    const { bass, period } = pulse, levels = bass.slice(first, last + 1).sort();
+    const low = levels[Math.floor(levels.length * .4)], high = levels[Math.floor(levels.length * .9)];
+    if (high < .0005 || high < low * 1.5) return [];
+    const profiles = [];
+    for (let i = Math.max(first, 4); i <= Math.min(model.count - 5, last); i++) {
+      if (i % 256 === 0) {
+        checkCancelled(cancelled); if (onProgress) onProgress(.35 + .035 * i / model.count); await tick();
+      }
+      if (bass[i] < high || bass[i] < Math.max(...bass.subarray(i - 3, i + 4))) continue;
+      const sample = attackSample(channels, rate, i * hop);
+      if (sample === null || sample < period || sample > model.total - period) continue;
+      const profile = attackProfile(model, sample, low);
+      if (profile.level >= high * .6) profiles.push(profile);
+    }
+    const salience = p => p.release + .25 * Math.min(2, p.level / high);
+    profiles.sort((x, y) => salience(y) - salience(x));
+    const events = profiles.slice(0, 384).sort((x, y) => x.sample - y.sample);
+    const fixed = options.fixedStart;
+    const starts = fixed === undefined ? events : events.some(x => Math.abs(x.sample - fixed) <= rate * .02)
+      ? [attackProfile(model, fixed, low)] : [];
+    const pairs = [];
+    for (let i = 0; i < starts.length; i++) {
+      if (i % 64 === 0) {
+        checkCancelled(cancelled); if (onProgress) onProgress(.385 + .015 * i / starts.length); await tick();
+      }
+      const a = starts[i];
+      for (const b of events) {
+        const length = b.sample - a.sample;
+        if (length < minimum || length < 4 * period) continue;
+        const match = beatMatch(model, a.sample, b.sample);
+        if (match.drift > .1 || match.coverage < .5) continue;
+        let tone = 0;
+        for (let k = 0; k < a.color.length; k++) tone += a.color[k] * b.color[k];
+        const level = Math.abs(Math.log((a.level + 1e-8) / (b.level + 1e-8)));
+        const toneWeight = options.mode === 'melody' ? .4 : options.mode === 'rhythm' ? .1 : .25;
+        const error = .25 * (2 - a.release - b.release) + (.55 - toneWeight) * (1 - match.rhythm)
+          + toneWeight * (1 - Math.min(1, tone)) + .2 * level + 2 * match.drift + match.group + .12 * (1 - match.coverage);
+        pairs.push({ start: a.sample, end: b.sample, error, rank: error - .25 * length / model.total });
+      }
+    }
+    return pairs.sort((x, y) => x.rank - y.rank).slice(0, 32);
+  }
   const preciseContext = [-80, -60, -40, -27, -18, -12, -8, -5, -3, -2, -1, 0, 1, 2, 3, 5, 8, 12, 18, 27, 40, 60, 80];
   async function preciseSeeds(model, minLength, quiet, onProgress, cancelled) {
     const { first, last, rms, threshold, hop, options } = model;
@@ -385,7 +549,7 @@
     for (let i = 0; i < starts.length; i++) {
       checkCancelled(cancelled);
       if (Date.now() >= nextYield) {
-        if (onProgress) onProgress(.35 + .36 * i / starts.length);
+        if (onProgress) onProgress(.4 + .31 * i / starts.length);
         await tick(); nextYield = Date.now() + 12;
       }
       const a = starts[i];
@@ -443,9 +607,8 @@
     }
     return power > 1e-9 ? diff / power : Infinity;
   }
-  function alignEnd(channels, rate, model, a, roughB, minLength) {
-    const { down, factor, total, hop } = model;
-    const radius = model.options.fixedStart === undefined ? hop : 2 * hop;
+  function alignEnd(channels, rate, model, a, roughB, minLength, radius = model.hop * (model.options.fixedStart === undefined ? 1 : 2)) {
+    const { down, factor, total } = model;
     const low = Math.max(a + minLength, roughB - radius), high = Math.min(total, roughB + radius);
     if (low > high) return null;
     const downA = Math.floor(a / factor), window = Math.round(.115 * rate / factor);
@@ -495,31 +658,63 @@
     const seconds = frames / rate;
     return (4 * lost + envelope) / power * (1 + .018 / seconds) + .45 * worst + .18 * seconds;
   }
-  function bestFade(channels, rate, a, b) {
+  function bestFade(channels, rate, a, b, beat = 0) {
     const available = Math.min(a, b - a);
     if (available < rate * .001) {
       const match = waveformMatch(channels, rate, a, b);
       return { fadeFrames: 0, fadeSeconds: 0, cost: match ? match.smoothError : Infinity };
     }
+    // For a beat entry, blend a portion of the pickup. If it is already
+    // phase-coherent, leave the PCM free to select a much shorter fade.
+    const window = Math.min(a, Math.round(beat / 3));
+    const mismatch = window ? Math.min(1, pcmError(channels, a - window, b - window, window, 1)) : 0;
     let best = { cost: Infinity };
     for (const ms of [1, 2, 4, 8, 12, 20, 32, 50, 80, 125, 200, 320, 500, 800]) {
       if (rate * ms > available * 1000) break;
       const frames = Math.round(rate * ms / 1000);
-      const cost = fadeCost(channels, rate, a, b, frames);
+      let cost = fadeCost(channels, rate, a, b, frames);
+      if (window) cost += .16 * mismatch * Math.log2(frames / window) ** 2;
       if (cost < best.cost) best = { cost, fadeSeconds: ms / 1000, fadeFrames: frames };
     }
     return best;
   }
+  // Keep the wider phrase in the score even when a short sample is repeated
+  // verbatim. Compare the notes and bass on *both* sides at the refined lag.
+  function phraseError(model, a, b) {
+    const { pulse, pitch, hop, count, options } = model;
+    const step = pulse.period || hop * 12;
+    const w = options.mode === 'rhythm' ? .15 : options.mode === 'melody' ? .85 : .6;
+    let cost = 0, weight = 0;
+    for (let k = -8; k < 8; k += .5) {
+      const i = Math.round((a + (k + .25) * step) / hop), j = Math.round((b + (k + .25) * step) / hop);
+      if (i < 0 || j >= count) continue;
+      let notes = 0;
+      for (let d = 0; d < 12; d++) notes += (pitch[i * 18 + d] - pitch[j * 18 + d]) ** 2;
+      const bass = Math.abs(pulse.bass[i] - pulse.bass[j]) / (pulse.bass[i] + pulse.bass[j] + .002);
+      // Square before averaging so an exact short copy cannot wash out
+      // a different progression several beats to either side.
+      cost += (w * notes / 2 + (1 - w) * bass) ** 2;
+      weight++;
+    }
+    return weight ? cost / weight : 0;
+  }
   function preciseCandidate(channels, rate, model, seed, minLength, quiet) {
-    const { hop, total, count, first, last, options } = model;
-    const start = options.fixedStart ?? seed.a * hop;
-    const end = alignEnd(channels, rate, model, start, start + (seed.b - seed.a) * hop, minLength);
+    const { hop, total, count, first, last, options, pulse } = model;
+    const entry = seed.start !== undefined;
+    const start = seed.start ?? options.fixedStart ?? seed.a * hop;
+    let end;
+    if (entry) {
+      // Retain attack timing when the two drum sounds differ. With repeating
+      // PCM recover the true period from the millisecond onset estimate.
+      const aligned = alignEnd(channels, rate, model, start, seed.end, minLength, Math.round(rate * .002));
+      end = aligned !== null && pcmError(channels, start, aligned, Math.round(rate * .12), 1) < .25 ? aligned : seed.end;
+    } else end = alignEnd(channels, rate, model, start, start + (seed.b - seed.a) * hop, minLength);
     if (end === null) return null;
     const length = end - start;
     // Move both endpoints together to put the blend between attacks while
     // preserving the sample-accurate period. Never move a pinned A.
     let best = null;
-    for (const ms of options.fixedStart === undefined ? [0, -15, 15, -45, 45, -90, 90] : [0]) {
+    for (const ms of options.fixedStart === undefined && !entry ? [0, -15, 15, -45, 45, -90, 90] : [0]) {
       const a = start + Math.round(rate * ms / 1000), b = a + length;
       if (a < 0 || b > total || (options.fixedStart === undefined && a < rate * .001)) continue;
       const ia = Math.round(a / hop), ib = Math.min(count - 1, Math.round(b / hop));
@@ -527,7 +722,7 @@
       if (ib > last || model.rms[ib] < model.threshold) continue;
       const wave = pcmError(channels, a, b, Math.round(rate * .12), 1);
       if (!Number.isFinite(wave)) continue;
-      const fade = bestFade(channels, rate, a, b);
+      const fade = bestFade(channels, rate, a, b, entry ? pulse.period : 0);
       if (!Number.isFinite(fade.cost)) continue;
       const detail = featureDistance(model, ia, ib, preciseContext, true);
       // A period between two 30 ms analysis frames can look like a misplaced
@@ -537,8 +732,17 @@
         + .1 * (1 - Math.min(window, a, total - b) / window));
       const seam = .5 * wave + .5 * fade.cost;
       const contextWeight = options.smoothSeam ? .38 : options.mode === 'melody' ? .72 : .6;
-      const error = contextWeight * context + (1 - contextWeight) * seam + quiet[ia] + quiet[ib];
+      const match = pulse.period && beatMatch(model, a, b);
+      const rhythm = match ? 1 - match.rhythm + match.drift + match.group : 0;
+      const phrase = phraseError(model, a, b);
+      // At a clearly matched return from a break the drums can change
+      // instruments. Prioritize the attack pattern over raw sample equality.
+      const local = contextWeight * context + (1 - contextWeight) * seam;
+      const error = quiet[ia] + quiet[ib] + (entry
+        ? seed.error + .12 * phrase + (options.smoothSeam ? .28 : .15) * local
+        : .7 * local + .75 * phrase + .1 * rhythm);
       if (!best || error < best.error) best = { loopStart: a, loopLength: length, error,
+        ...(match && { estimatedBpm: pulse.bpm, beatScore: match.rhythm }),
         fadeFrames: fade.fadeFrames, fadeSeconds: fade.fadeSeconds, seamScore: 1 / (1 + seam),
         bassScore: 1 / (1 + detail.bass), rhythmScore: 1 / (1 + detail.rhythm),
         melodyScore: 1 / (1 + detail.melody), detectionMode: options.mode };
@@ -563,6 +767,7 @@
         if (!matches) break;
       }
       if (matches) return { ...result, loopStart: 0, loopLength: n, fadeFrames: 0, fadeSeconds: 0,
+        ...(result.estimatedBpm && { beatScore: 1 }),
         error: 0, bassScore: 1, rhythmScore: 1, melodyScore: 1, seamScore: 1 };
     }
     return null;
@@ -570,9 +775,13 @@
   async function detectPrecise(channels, sampleRate, onProgress, cancelled, value) {
     const options = detectionOptions(value), total = checkDetectionInput(channels, sampleRate);
     if (options.fixedStart !== undefined) integer(options.fixedStart, '固定するA', 0, total - 1);
-    const model = await analyseLoopFeatures(channels, sampleRate, onProgress, cancelled, options);
+    const model = await analyseLoopFeatures(channels, sampleRate, onProgress, cancelled, options, true);
     const minimum = minimumLoopLength(model, sampleRate), quiet = quietEdges(model);
+    checkCancelled(cancelled);
+    const entries = await beatSeeds(channels, sampleRate, model, minimum, onProgress, cancelled);
+    model.pulse.timbre = null;
     const seeds = await preciseSeeds(model, minimum, quiet, onProgress, cancelled);
+    seeds.push(...entries);
     const results = [];
     let nextYield = 0;
     for (let i = 0; i < seeds.length; i++) {
@@ -593,7 +802,10 @@
     const tolerance = options.smoothSeam ? .035 : .1;
     const bias = options.lengthPreference === 'long' ? .2 : .15;
     const span = (model.last - model.first + 1) * model.hop;
-    const rank = x => Math.max(0, x.error - bestError - tolerance) + .1 * x.error - bias * x.loopLength / span;
+    // When every join is imperfect, a few extra seconds should carry less
+    // weight than preserving the phrase, even within the tolerance above.
+    const rank = x => Math.max(0, x.error - bestError - tolerance)
+      + .1 * x.error * (1 + x.error) - bias * x.loopLength / span;
     results.sort((x, y) => rank(x) - rank(y));
     const chosen = [];
     for (const { error, ...c } of results) {
